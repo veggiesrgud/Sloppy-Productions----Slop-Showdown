@@ -74,7 +74,10 @@ func _ready() -> void:
 		if audio:
 			sound.play()
 	elif video_ready:
-		video.queue_free()
+		video.play()
+		video.stream_position = maxf(0.0, video.get_stream_length() - 0.05)
+		await get_tree().process_frame
+		video.paused = true
 		_show_panel(panel)
 	else:
 		_show_panel(panel)
