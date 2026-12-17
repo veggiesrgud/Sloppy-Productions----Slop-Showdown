@@ -1,5 +1,7 @@
 extends Control
 
+const _INTRO_PLAYED_META := "modes_intro_played"
+
 var _panel: VBoxContainer = null
 var _gdsync_status: Label = null
 
@@ -65,11 +67,15 @@ func _ready() -> void:
 		sound.stream = audio
 		add_child(sound)
 
-	if video_ready:
+	if video_ready and not Engine.get_meta(_INTRO_PLAYED_META, false):
+		Engine.set_meta(_INTRO_PLAYED_META, true)
 		video.finished.connect(_on_video_finished)
 		video.play()
 		if audio:
 			sound.play()
+	elif video_ready:
+		video.queue_free()
+		_show_panel(panel)
 	else:
 		_show_panel(panel)
 
