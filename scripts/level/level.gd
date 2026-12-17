@@ -14,6 +14,16 @@ var _nickname_heights_requested := false
 var _nickname_height_requesters: Dictionary = {}
 var _last_local_health := 100
 var _join_deadline_msec := 0
+
+enum RoundState { WAITING, PLAYING, ENDED }
+const ROUND_COUNTDOWN := 5.0
+const ROUND_LENGTH := 180.0
+var _round_state := RoundState.WAITING
+var _round_time_left := ROUND_COUNTDOWN
+var _last_synced_second := -1
+var _last_synced_state := -1
+var _winner_name := ""
+var _winner_kills := 0
 var _quick_play_session := false
 
 @onready var players_container: Node3D = $PlayersContainer
@@ -40,6 +50,7 @@ func _ready():
 
 	pause_menu.hide_menu()
 	main_menu.show_menu()
+	_set_hud_visible(false)
 	multiplayer_chat.set_process_input(true)
 
 	if main_menu:
@@ -93,7 +104,24 @@ func _process(_delta: float) -> void:
 			_show_player_list()
 	elif player_list_visible:
 		_hide_player_list()
+	_tick_round(_delta)
 	_watchdog_local_player()
+
+
+func _set_hud_visible(show_hud: bool) -> void:
+	var hud := get_node_or_null("HUD") as CanvasLayer
+	if hud:
+		hud.visible = show_hud
+
+
+func _reset_round() -> void:
+	_round_state = RoundState.WAITING
+	_round_time_left = ROUND_COUNTDOWN
+	_last_synced_second = -1
+	_last_synced_state = -1
+	_winner_name = ""
+	_winner_kills = 0
+	_update_round_ui(RoundState.WAITING, ROUND_COUNTDOWN, "", 0)
 
 
 func _watchdog_local_player() -> void:
@@ -169,6 +197,8 @@ func _reset_session_ui() -> void:
 	_hide_pause_menu(false)
 	main_menu.set_status("")
 	main_menu.show_menu()
+	_set_hud_visible(false)
+	_reset_round()
 	Network.start_lan_discovery()
 	_refresh_server_list()
 	_last_local_health = 100
@@ -182,6 +212,7 @@ func _on_player_connected(peer_id, player_info):
 		_join_deadline_msec = 0
 		main_menu.set_status("")
 		main_menu.hide_menu()
+		_set_hud_visible(true)
 		_update_mouse_mode()
 	if multiplayer.is_server() and player:
 		player.call_deferred("_sync_inventory_to_owner")
@@ -191,6 +222,9 @@ func _on_player_connected(peer_id, player_info):
 	elif not _nickname_heights_requested:
 		_nickname_heights_requested = true
 		call_deferred("_request_nickname_heights")
+	if multiplayer.is_server():
+		_last_synced_state = -1
+		_last_synced_second = -1
 	_refresh_player_list()
 
 
@@ -211,6 +245,7 @@ func _on_quick_play_matched() -> void:
 	_join_deadline_msec = 0
 	main_menu.set_status("")
 	main_menu.hide_menu()
+	_set_hud_visible(true)
 	_spawn_online_players()
 	_update_mouse_mode()
 
@@ -685,8 +720,99 @@ func _on_inventory_closed():
 	_update_mouse_mode()
 
 
+func _tick_round(delta: float) -> void:
+	if not multiplayer.has_multiplayer_peer() or not multiplayer.is_server():
+		return
+	if _round_state == RoundState.WAITING:
+		if not _all_players_spawned():
+			_round_time_left = ROUND_COUNTDOWN
+			_sync_round_if_needed()
+			return
+		_round_time_left -= delta
+		if _round_time_left <= 0.0:
+			_round_state = RoundState.PLAYING
+			_round_time_left = ROUND_LENGTH
+	elif _round_state == RoundState.PLAYING:
+		_round_time_left -= delta
+		if _round_time_left <= 0.0:
+			_round_state = RoundState.ENDED
+			_round_time_left = 0.0
+			_pick_winner()
+	_sync_round_if_needed()
+
+
+func _sync_round_if_needed() -> void:
+	var sec := int(ceil(_round_time_left))
+	if sec == _last_synced_second and _round_state == _last_synced_state:
+		return
+	_last_synced_second = sec
+	_last_synced_state = _round_state
+	_sync_round.rpc(_round_state, _round_time_left, _winner_name, _winner_kills)
+
+
+@rpc("any_peer", "call_local", "reliable")
+func _sync_round(state: int, time_left: float, winner_name: String, winner_kills: int) -> void:
+	var sender := multiplayer.get_remote_sender_id()
+	if sender != 1 and not (sender == 0 and multiplayer.is_server()):
+		return
+	_update_round_ui(state, time_left, winner_name, winner_kills)
+
+
+func _all_players_spawned() -> bool:
+	for id in Network.players:
+		if int(id) == 1:
+			continue
+		if not players_container.has_node(str(id)):
+			return false
+	return true
+
+
+func _pick_winner() -> void:
+	_winner_name = ""
+	_winner_kills = -1
+	for id in Network.players:
+		var info: Dictionary = Network.players[id]
+		var k := int(info.get("kills", 0))
+		if k > _winner_kills:
+			_winner_kills = k
+			_winner_name = str(info.get("nick", "Player_" + str(id)))
+	if _winner_kills < 0:
+		_winner_kills = 0
+	if _winner_name.is_empty():
+		_winner_name = "Nobody"
+
+
+func _update_round_ui(state: int, time_left: float, winner_name: String, winner_kills: int) -> void:
+	_round_state = state
+	_round_time_left = time_left
+	_winner_name = winner_name
+	_winner_kills = winner_kills
+	var timer_label := get_node_or_null("HUD/RoundTimer") as Label
+	var banner := get_node_or_null("HUD/WinBanner") as Label
+	if timer_label:
+		match state:
+			RoundState.WAITING:
+				timer_label.visible = true
+				timer_label.text = "ROUND STARTS IN %d" % maxi(1, int(ceil(time_left)))
+			RoundState.PLAYING:
+				timer_label.visible = true
+				timer_label.text = "%d:%02d" % [int(time_left) / 60, int(time_left) % 60]
+			_:
+				timer_label.visible = false
+	if banner:
+		if state == RoundState.ENDED:
+			banner.visible = true
+			banner.text = "SUPER SLOPPY WIN!\n%s" % winner_name
+		else:
+			banner.visible = false
+
+
 func is_gameplay_input_blocked() -> bool:
-	return pause_menu.is_menu_visible()
+	if pause_menu.is_menu_visible():
+		return true
+	if multiplayer.has_multiplayer_peer():
+		return _round_state != RoundState.PLAYING
+	return false
 
 
 func is_camera_input_blocked() -> bool:
